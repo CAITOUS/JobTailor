@@ -36,14 +36,25 @@ function fillList(ul, items) {
     ul.appendChild(li);
   }
 }
-// Chrome rejects a download path if any folder or file name ends in a dot or a space
-// ("Acme Inc.", or a title cut off mid-phrase), so trim those after shortening.
-const safeName = (s) => String(s || '')
-  .replace(/[\u0000-\u001F\u007F\\/:*?"<>|]+/g, '')
-  .replace(/\s+/g, ' ')
-  .trim()
-  .slice(0, 60)
-  .replace(/^[.\s]+|[.\s]+$/g, '') || 'Untitled';
+// Chrome rejects a download path ("Invalid filename") if any folder or file name:
+// - contains control or invisible format characters (zero-width spaces, direction
+//   marks, soft hyphens, BOM), which job sites often hide in company names and titles
+// - contains \ / : * ? " < > |
+// - starts with ~, or starts/ends with a dot or space
+// - is a Windows reserved name (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+const RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+const safeName = (s, fallback = 'Untitled') => {
+  const out = String(s || '')
+    .normalize('NFC')
+    .replace(/[\p{C}\\/:*?"<>|]+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60)
+    .replace(/^[~.\s]+|[.\s]+$/g, '');
+  return !out || RESERVED.test(out) ? fallback : out;
+};
+// Last resort: plain ASCII letters, digits, spaces and dashes only.
+const asciiName = (s, fallback) => String(s || '').normalize('NFKD').replace(/[^A-Za-z0-9 -]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 40) || fallback;
 
 async function targetTab() {
   const param = new URLSearchParams(location.search).get('tabId');
@@ -105,11 +116,14 @@ function renderJob() {
   $('jobDesc').value = j.description;
   $('descLen').textContent = `${j.description.length.toLocaleString()} chars from ${j.source}`;
 }
+// Drops invisible format characters (zero-width spaces, direction marks, soft hyphens)
+// that job sites hide in text; keeps emoji joiners out of names too.
+const clean = (v) => String(v || '').replace(/[\p{Cf}\p{Cc}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 function readJobFields() {
   Object.assign(state.job, {
-    title: $('jobTitle').value.trim(),
-    company: $('jobCompany').value.trim(),
-    location: $('jobLocation').value.trim(),
+    title: clean($('jobTitle').value),
+    company: clean($('jobCompany').value),
+    location: clean($('jobLocation').value),
     description: $('jobDesc').value.trim(),
   });
 }
@@ -119,7 +133,7 @@ $('readJob').addEventListener('click', async () => {
   try {
     const job = await runInTab(extractJobFromPage);
     if (!job || job.description.length < 100) throw new Error('No job description found on this page. Open the full posting, or paste the description into the box.');
-    state.job = job;
+    state.job = { ...job, title: clean(job.title), company: clean(job.company), location: clean(job.location) };
     state.result = null;
     state.logId = null;
     $('result').hidden = true;
@@ -222,19 +236,23 @@ function flash(btn, text, ms = 2500) {
   btn._flash = setTimeout(() => { btn.textContent = btn.dataset.label; btn.classList.remove('done'); }, ms);
 }
 
-// Saves to Downloads/<filename>. If the browser rejects the path, retries once as a
-// flat file name with a Save As dialog. Returns where it was saved, for the status line.
-async function download(bytes, filename, fallbackName) {
+// Tries each candidate path in turn until the browser accepts one: the tidy folder
+// path, then the same in plain ASCII, then a fixed name that can't be rejected.
+// Returns where it was saved, for the status line.
+async function download(bytes, candidates) {
   const url = URL.createObjectURL(new Blob([bytes], { type: DOCX_MIME }));
+  let lastErr;
   try {
-    try {
-      await chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
-      return `Downloads/${filename}`;
-    } catch (e) {
-      console.warn('Job Tailor: download path rejected, retrying', filename, e);
-      await chrome.downloads.download({ url, filename: fallbackName, saveAs: true, conflictAction: 'uniquify' });
-      return `${fallbackName} (where you chose to save it)`;
+    for (const filename of candidates) {
+      try {
+        await chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
+        return `Downloads/${filename}`;
+      } catch (e) {
+        lastErr = e;
+        console.warn('Job Tailor: browser rejected download name', JSON.stringify(filename), e.message);
+      }
     }
+    throw new Error(`${lastErr ? lastErr.message : 'Download failed'} (tried: ${candidates.map((c) => JSON.stringify(c)).join(', ')})`);
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
@@ -242,8 +260,8 @@ async function download(bytes, filename, fallbackName) {
 function folderFor(settings) {
   const company = safeName((state.job && state.job.company) || state.result.company);
   const title = safeName((state.job && state.job.title) || state.result.job_title);
-  const who = safeName(settings.profile.fullName || 'Me');
-  return { dir: `Job Tailor/${company} - ${title}`, who, company };
+  const who = safeName(settings.profile.fullName, 'Me');
+  return { dir: `Job Tailor/${company} - ${title}`, who, company, raw: { company, title, who } };
 }
 
 async function downloadDoc(btn, kind) {
@@ -252,12 +270,17 @@ async function downloadDoc(btn, kind) {
   busy($('docStatus'), `Building ${kind.toLowerCase()}…`);
   try {
     const settings = await getSettings();
-    const { dir, who, company } = folderFor(settings);
+    const { dir, who, company, raw } = folderFor(settings);
     const bytes = kind === 'Resume'
       ? buildResumeDocx(settings.profile, state.result.resume, { qr: settings.qrCodes })
       : buildCoverLetterDocx(settings.profile, state.result.cover_letter);
-    const name = `${who} - ${kind} - ${company}.docx`;
-    const saved = await download(bytes, `${dir}/${name}`, name);
+    const a = { who: asciiName(raw.who, 'Me'), company: asciiName(raw.company, 'Company'), title: asciiName(raw.title, 'Job') };
+    const stamp = new Date().toISOString().slice(0, 10);
+    const saved = await download(bytes, [
+      `${dir}/${who} - ${kind} - ${company}.docx`,
+      `Job Tailor/${a.company} - ${a.title}/${a.who} - ${kind} - ${a.company}.docx`,
+      `Job Tailor/${kind} ${stamp}.docx`,
+    ]);
     flash(btn, `✓ ${kind} saved`);
     docStatus(`${kind} saved to ${saved}`);
   } catch (e) {
@@ -315,7 +338,7 @@ $('markApplied').addEventListener('click', async (ev) => {
     const next = normalizeEntry((await getLog()).find((x) => x.id === state.logId), settings.followUpDays);
     await renderApplied();
     updateDueCount();
-    docStatus(`Marked as applied to ${String(next.company || 'this job').replace(/\.$/, '')}. Follow-up #1 due ${shortDate(next.nextFollowUpAt)} (${settings.followUpDays} days). Track it in the Log tab.`);
+    docStatus(`Marked as applied to ${safeName(next.company, 'this job')}. Follow-up #1 due ${shortDate(next.nextFollowUpAt)} (${settings.followUpDays} days). Track it in the Log tab.`);
   } catch (err) {
     docStatus(`Couldn't mark as applied: ${err.message}`, true);
   } finally {

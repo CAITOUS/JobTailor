@@ -2,6 +2,11 @@
 
 Download any version from [Releases](https://github.com/CAITOUS/JobTailor/releases). To update, back up, replace the files in your Job Tailor folder, then click **Reload** on the extension card. Never click Remove.
 
+## 1.3.2 · December 2026
+
+- **Fixed: downloads still failing with "Invalid filename".** Job sites often hide invisible characters (zero-width spaces, direction marks, soft hyphens) in company names and titles, and the browser rejects file names that contain them. Job Tailor now strips them when it reads a posting and again when it names a file. It also handles names starting with ~ and Windows-reserved names such as CON.
+- If a name is still rejected, Job Tailor retries with a plain-letters version, then with "Resume <date>.docx", so a download always saves. Any error now lists the names it tried.
+
 ## 1.3.1 · December 2026
 
 - **Fixed: Download buttons did nothing** for some jobs. When the company or job title ended in a period (for example "Acme Inc.") or a long title was cut off at a space, the browser rejected the folder name and the error was hidden. Names are now cleaned up, and if a path is still rejected, Job Tailor falls back to a Save As dialog.
