@@ -36,7 +36,14 @@ function fillList(ul, items) {
     ul.appendChild(li);
   }
 }
-const safeName = (s) => String(s || '').replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Untitled';
+// Chrome rejects a download path if any folder or file name ends in a dot or a space
+// ("Acme Inc.", or a title cut off mid-phrase), so trim those after shortening.
+const safeName = (s) => String(s || '')
+  .replace(/[\u0000-\u001F\u007F\\/:*?"<>|]+/g, '')
+  .replace(/\s+/g, ' ')
+  .trim()
+  .slice(0, 60)
+  .replace(/^[.\s]+|[.\s]+$/g, '') || 'Untitled';
 
 async function targetTab() {
   const param = new URLSearchParams(location.search).get('tabId');
@@ -67,6 +74,7 @@ function showTab(name) {
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('main > section').forEach((s) => { s.hidden = s.id !== `tab-${name}`; });
   if (name === 'log') renderLog();
+  if (name === 'job' && state.result) renderApplied();
   if (name === 'context') renderContext();
 }
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
@@ -198,58 +206,121 @@ function renderResult() {
   renderGaps(r.gaps);
   fillList($('checks'), r.check_before_sending);
   $('resumePreview').textContent = resumeToText(r.resume);
+  setStatus($('docStatus'), '');
+  renderApplied();
 }
 
-async function download(bytes, filename) {
+// Status line right under the document buttons, so feedback shows where the user clicked.
+const docStatus = (msg, isErr = false) => setStatus($('docStatus'), msg, isErr);
+
+// Briefly confirms a click on the button itself.
+function flash(btn, text, ms = 2500) {
+  if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+  btn.textContent = text;
+  btn.classList.add('done');
+  clearTimeout(btn._flash);
+  btn._flash = setTimeout(() => { btn.textContent = btn.dataset.label; btn.classList.remove('done'); }, ms);
+}
+
+// Saves to Downloads/<filename>. If the browser rejects the path, retries once as a
+// flat file name with a Save As dialog. Returns where it was saved, for the status line.
+async function download(bytes, filename, fallbackName) {
   const url = URL.createObjectURL(new Blob([bytes], { type: DOCX_MIME }));
   try {
-    await chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
+    try {
+      await chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
+      return `Downloads/${filename}`;
+    } catch (e) {
+      console.warn('Job Tailor: download path rejected, retrying', filename, e);
+      await chrome.downloads.download({ url, filename: fallbackName, saveAs: true, conflictAction: 'uniquify' });
+      return `${fallbackName} (where you chose to save it)`;
+    }
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 }
 function folderFor(settings) {
-  const company = safeName(state.job.company || state.result.company);
-  const title = safeName(state.job.title || state.result.job_title);
+  const company = safeName((state.job && state.job.company) || state.result.company);
+  const title = safeName((state.job && state.job.title) || state.result.job_title);
   const who = safeName(settings.profile.fullName || 'Me');
   return { dir: `Job Tailor/${company} - ${title}`, who, company };
 }
 
-$('dlResume').addEventListener('click', async () => {
-  const settings = await getSettings();
-  const { dir, who, company } = folderFor(settings);
-  await download(buildResumeDocx(settings.profile, state.result.resume, { qr: settings.qrCodes }), `${dir}/${who} - Resume - ${company}.docx`);
-});
-$('dlCover').addEventListener('click', async () => {
-  const settings = await getSettings();
-  const { dir, who, company } = folderFor(settings);
-  await download(buildCoverLetterDocx(settings.profile, state.result.cover_letter), `${dir}/${who} - Cover Letter - ${company}.docx`);
-});
-$('copyCover').addEventListener('click', async () => {
-  await navigator.clipboard.writeText(letterToText(state.result.cover_letter));
-  setStatus($('jobStatus'), 'Cover letter copied.');
+async function downloadDoc(btn, kind) {
+  if (!state.result) return docStatus('Tailor a job first, then download.', true);
+  btn.disabled = true;
+  busy($('docStatus'), `Building ${kind.toLowerCase()}…`);
+  try {
+    const settings = await getSettings();
+    const { dir, who, company } = folderFor(settings);
+    const bytes = kind === 'Resume'
+      ? buildResumeDocx(settings.profile, state.result.resume, { qr: settings.qrCodes })
+      : buildCoverLetterDocx(settings.profile, state.result.cover_letter);
+    const name = `${who} - ${kind} - ${company}.docx`;
+    const saved = await download(bytes, `${dir}/${name}`, name);
+    flash(btn, `✓ ${kind} saved`);
+    docStatus(`${kind} saved to ${saved}`);
+  } catch (e) {
+    docStatus(`${kind} download failed: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('dlResume').addEventListener('click', (ev) => downloadDoc(ev.currentTarget, 'Resume'));
+$('dlCover').addEventListener('click', (ev) => downloadDoc(ev.currentTarget, 'Cover Letter'));
+$('copyCover').addEventListener('click', async (ev) => {
+  try {
+    await navigator.clipboard.writeText(letterToText(state.result.cover_letter));
+    flash(ev.currentTarget, '✓ Copied');
+    docStatus('Cover letter copied to the clipboard.');
+  } catch (e) {
+    docStatus(`Couldn't copy: ${e.message}`, true);
+  }
 });
 $('autofill').addEventListener('click', async () => {
   try {
     const { profile } = await getSettings();
     const filled = await runInTab(autofillContactFields, [profile]);
-    setStatus($('jobStatus'), filled && filled.length
+    docStatus(filled && filled.length
       ? `Filled ${filled.length} field(s): ${filled.join('; ')}. Review before submitting.`
       : 'No empty contact fields found on this page (or it is inside a frame the extension can’t see).');
   } catch (e) {
-    setStatus($('jobStatus'), e.message, true);
+    docStatus(e.message, true);
   }
 });
-$('markApplied').addEventListener('click', async () => {
-  if (!state.logId) return;
-  const [log, settings] = await Promise.all([getLog(), getSettings()]);
-  const entry = log.find((e) => e.id === state.logId);
-  if (!entry) return;
-  const e = normalizeEntry(entry, settings.followUpDays);
-  if (e.status === 'applied') return setStatus($('jobStatus'), 'Already marked as applied.');
-  await changeStage(e, 'applied', settings, 'Marked as applied from the Job tab');
-  const next = (await getLog()).find((x) => x.id === state.logId);
-  setStatus($('jobStatus'), `Marked as applied. First follow-up is due ${shortDate(next.nextFollowUpAt)} (see the Log tab).`);
+
+// Shows on the button whether this job is already marked applied.
+async function renderApplied() {
+  const btn = $('markApplied');
+  const entry = state.logId && (await getLog()).find((x) => x.id === state.logId);
+  const applied = entry && entry.appliedAt;
+  btn.textContent = applied ? `✓ Applied ${shortDate(entry.appliedAt)}` : 'Mark as applied';
+  btn.classList.toggle('done', !!applied);
+  btn.title = applied ? `Stage: ${stageLabel(entry.status)}. Change it in the Log tab.` : 'Moves this job to Applied and schedules the first follow-up';
+}
+
+$('markApplied').addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  try {
+    if (!state.logId) return docStatus('Nothing to mark yet: tailor this job first so it is in the log.', true);
+    const [log, settings] = await Promise.all([getLog(), getSettings()]);
+    const entry = log.find((e) => e.id === state.logId);
+    if (!entry) return docStatus('This job is no longer in the log (it may have been deleted). Tailor it again to re-add it.', true);
+    const e = normalizeEntry(entry, settings.followUpDays);
+    if (e.appliedAt) {
+      return docStatus(`Already applied on ${shortDate(e.appliedAt)} (stage: ${stageLabel(e.status)}). Next follow-up: ${e.nextFollowUpAt ? shortDate(e.nextFollowUpAt) : 'none set'}.`);
+    }
+    btn.disabled = true;
+    await changeStage(e, 'applied', settings, 'Marked as applied from the Job tab');
+    const next = normalizeEntry((await getLog()).find((x) => x.id === state.logId), settings.followUpDays);
+    await renderApplied();
+    updateDueCount();
+    docStatus(`Marked as applied to ${String(next.company || 'this job').replace(/\.$/, '')}. Follow-up #1 due ${shortDate(next.nextFollowUpAt)} (${settings.followUpDays} days). Track it in the Log tab.`);
+  } catch (err) {
+    docStatus(`Couldn't mark as applied: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 // ---------- GAPS → ACTION ITEMS ----------
