@@ -2,6 +2,12 @@
 
 Download any version from [Releases](https://github.com/CAITOUS/JobTailor/releases). To update, back up, replace the files in your Job Tailor folder, then click **Reload** on the extension card. Never click Remove.
 
+## 1.3.1 · December 2026
+
+- **Fixed: Download buttons did nothing** for some jobs. When the company or job title ended in a period (for example "Acme Inc.") or a long title was cut off at a space, the browser rejected the folder name and the error was hidden. Names are now cleaned up, and if a path is still rejected, Job Tailor falls back to a Save As dialog.
+- **Feedback where you click.** A status line under the document buttons confirms each download with the saved path, and shows any error. Buttons briefly show ✓ when done.
+- **Mark as applied** now shows ✓ Applied with the date on the button, confirms the first follow-up date, updates the follow-up badge, and explains why when it can't mark the job.
+
 ## 1.3.0 · November 2026
 
 - **Clickable links.** Email, LinkedIn and website in the resume and cover letter are real hyperlinks. The full address stays visible as text, on its own line, so applicant tracking systems read it and long URLs don't wrap.
